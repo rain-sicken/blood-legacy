@@ -102,7 +102,7 @@ A GitHub Actions workflow runs every **6 hours** on public `ubuntu-24.04` runner
 1. Poll `anomalyco/blood` for new stable release tags (`vX.Y.Z`).
 2. Download and SHA-256-verify the official upstream seed binary.
 3. Build the compiler with `BLOOD_CPU=generic`, strip it, and seal the matching `std-store`.
-4. Verify no `x86-64-v2/v3/v4` ELF property note, AVX/AVX2/FMA/BMI1/BMI2 instructions, or `DT_RELR` exist, and run an end-to-end smoke test (`--version`, `new`, `check`, `build`, execute output, `run`) under `qemu-x86_64 -cpu qemu64`.
+4. Verify no `x86-64-v2/v3/v4` ELF property note, post-baseline instructions (SSSE3/SSE4/AVX/AVX2/FMA/BMI1/BMI2), or `DT_RELR` exist in either `blood` or its `std-store` runtime/std libraries, and run an end-to-end smoke test (`--version`, `new`, `check`, `test`, `build`, execute output, `run`) under `qemu-x86_64 -cpu qemu64`.
 5. Sign SLSA build provenance attestations and publish `blood-<version>-linux-x86_64-generic.tar.gz` and `SHA256SUMS.txt` under **Releases** only if every check passes.
 
 **Note:** GitHub automatically disables scheduled workflows in public repositories after **60 days** without repository commits. If automated polling pauses, re-enable it in the repository's **Actions** tab or trigger **Build Generic Blood Release** manually via `workflow_dispatch`.

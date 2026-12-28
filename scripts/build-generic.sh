@@ -59,6 +59,8 @@ CLANG="$(command -v "${BLOOD_CLANG:-clang}")"
 [[ -x "$CLANG" ]] || { printf 'error: clang not found (set BLOOD_CLANG)\n' >&2; exit 1; }
 
 # Wrapper is intentionally NOT named clang* so Blood's non-LTO ld.bfd path is used cleanly.
+# Standalone `-v` (with optional `--target`) is forwarded directly so Blood's default-config
+# probe marks cc.trust as Verified, allowing std-store sealing to use this wrapper (and sysroot).
 WRAPPER="$WORK/cc/b2cc-generic"
 
 if [[ -n "$SYSROOT" ]]; then
@@ -70,12 +72,25 @@ if [[ -n "$SYSROOT" ]]; then
   cat > "$WRAPPER" <<EOF
 #!/bin/sh
 set -eu
+probe_v=0; probe_only=1; skip_next=0; compile=0; shared=0
 for a in "\$@"; do
+  if [ "\$skip_next" = 1 ]; then skip_next=0; continue; fi
   case \$a in
     --version|-dumpmachine|-print-*|-###) exec "$CLANG" "\$@" ;;
-    -c|-S|-M|-MM|-E) exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    -c|-S|-M|-MM|-E) compile=1; probe_only=0 ;;
+    -shared) shared=1; probe_only=0 ;;
+    *) probe_only=0 ;;
   esac
 done
+if [ "\$probe_v" = 1 ] && [ "\$probe_only" = 1 ]; then
+  exec "$CLANG" "\$@"
+fi
+if [ "\$compile" = 1 ]; then
+  exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
+fi
 n=\$#; i=0
 while [ \$i -lt \$n ]; do
   a=\$1; shift
@@ -85,21 +100,37 @@ while [ \$i -lt \$n ]; do
   esac
   i=\$((i+1))
 done
+if [ "\$shared" = 0 ]; then
+  set -- "\$@" -Wl,--build-id=sha1
+fi
 exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -fuse-ld=bfd \
   -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
   -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
-  "\$@" "$COMPAT_OBJ" -Wl,-z,nopack-relative-relocs -Wl,--build-id=sha1 -ldl -lpthread
+  "\$@" "$COMPAT_OBJ" -Wl,-z,nopack-relative-relocs -ldl -lpthread
 EOF
 else
   cat > "$WRAPPER" <<EOF
 #!/bin/sh
 set -eu
+probe_v=0; probe_only=1; skip_next=0; compile=0; shared=0
 for a in "\$@"; do
+  if [ "\$skip_next" = 1 ]; then skip_next=0; continue; fi
   case \$a in
     --version|-dumpmachine|-print-*|-###) exec "$CLANG" "\$@" ;;
-    -c|-S|-M|-MM|-E) exec "$CLANG" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    -c|-S|-M|-MM|-E) compile=1; probe_only=0 ;;
+    -shared) shared=1; probe_only=0 ;;
+    *) probe_only=0 ;;
   esac
 done
+if [ "\$probe_v" = 1 ] && [ "\$probe_only" = 1 ]; then
+  exec "$CLANG" "\$@"
+fi
+if [ "\$compile" = 1 ]; then
+  exec "$CLANG" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
+fi
 n=\$#; i=0
 while [ \$i -lt \$n ]; do
   a=\$1; shift
@@ -109,8 +140,11 @@ while [ \$i -lt \$n ]; do
   esac
   i=\$((i+1))
 done
+if [ "\$shared" = 0 ]; then
+  set -- "\$@" -Wl,--build-id=sha1
+fi
 exec "$CLANG" -fuse-ld=bfd -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
-  "\$@" -Wl,-z,nopack-relative-relocs -Wl,--build-id=sha1
+  "\$@" -Wl,-z,nopack-relative-relocs
 EOF
 fi
 chmod 0755 "$WRAPPER"
@@ -137,64 +171,122 @@ chmod 0755 "$WORK/stage/blood"
 strip --strip-all "$WORK/stage/blood"
 
 printf '==> Building matching sealed std-store\n'
-# Use the real Clang binary (not the wrapper) so Blood marks cc.trust as Verified for std-archive.
-(cd -- "$WORK/src" && BLOOD_CC="$CLANG" "$WORK/stage/blood" --db "$WORK/std-db" build --std-store "$WORK/stage/std-store")
+(cd -- "$WORK/src" && "$WORK/stage/blood" --db "$WORK/std-db" build --std-store "$WORK/stage/std-store")
 test -s "$WORK/stage/std-store/sysroot.k2"
 if [[ -n "$(find "$WORK/stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \))" ]]; then
   printf 'error: unexpected temporary/debug files found in std-store\n' >&2
   exit 1
 fi
 
-printf '==> Verifying ELF ISA floor (no x86-64-v2/v3/v4 note, no AVX/AVX2/FMA/BMI1/BMI2, no DT_RELR)\n'
-readelf -n "$WORK/stage/blood" > "$WORK/notes.txt"
-if grep -Eqi 'x86-64-v[234]' "$WORK/notes.txt"; then
-  printf 'error: binary declares x86-64-v2/v3/v4 in .note.gnu.property\n' >&2
-  cat "$WORK/notes.txt" >&2
-  exit 1
-fi
+check_elf_isa() {
+  local target="$1"
+  local label="$2"
+  local notes dynamic hits
 
-# Scan all disassembled mnemonics for AVX/AVX2/FMA/F16C/AVX-512 (v*), BMI1 (excl. baseline-safe rep bsf/tzcnt),
-# BMI2, and post-baseline x86-64-v2/v3 instructions.
-ISA_HITS="$(objdump -d --no-show-raw-insn "$WORK/stage/blood" | awk '
-  BEGIN {
-    split("andn bextr blsi blsmsk blsr bzhi mulx pdep pext rorx sarx shlx shrx " \
-          "lzcnt popcnt movbe crc32 " \
-          "pcmpestri pcmpestrm pcmpistri pcmpistrm pcmpgtq " \
-          "pinsrb pinsrd pinsrq pextrb pextrd pextrq pmuldq pmulld ptest " \
-          "roundps roundpd roundss roundsd mpsadbw phminposuw " \
-          "phaddw phaddd phaddsw pmaddubsw phsubw phsubd phsubsw " \
-          "psignb psignw psignd pmulhrsw pabsb pabsw pabsd", arr, " ")
-    for (i in arr) banned[arr[i]] = 1
-    split("lock rep repz repe repnz repne data16 rex rex.W rex.R rex.X rex.B " \
-          "rex.WR rex.WB rex.RX rex.XB rex.RXB rex.WRX rex.WRB rex.WXB rex.WRXB " \
-          "notrack bnd cs ds es fs gs ss", pref, " ")
-    for (i in pref) is_pref[pref[i]] = 1
-  }
-  /\t/ {
-    idx = index($0, "\t")
-    rhs = substr($0, idx + 1)
-    n = split(rhs, tok, /[[:space:]]+/)
-    k = 1
-    while (k <= n && (tok[k] == "" || (tok[k] in is_pref))) k++
-    if (k > n) next
-    m = tok[k]
-    if ((m ~ /^v[a-z][a-z0-9]*$/ && m != "verr" && m != "verw") || (m in banned)) {
-      print $0
-      hits++
-      if (hits >= 20) exit
+  notes="$(readelf -n "$target" 2>/dev/null || true)"
+  if grep -Eqi 'x86-64-v[234]' <<< "$notes"; then
+    printf 'error: %s declares x86-64-v2/v3/v4 in .note.gnu.property\n' "$label" >&2
+    printf '%s\n' "$notes" >&2
+    exit 1
+  fi
+
+  if [[ "$target" != *.a ]]; then
+    dynamic="$(readelf -d "$target" 2>/dev/null || true)"
+    if grep -q '(RELR)' <<< "$dynamic"; then
+      printf 'error: DT_RELR relocation packing found in %s\n' "$label" >&2
+      exit 1
+    fi
+  fi
+
+  # Scan all disassembled mnemonics:
+  # - Always reject AVX/AVX2/FMA/F16C/AVX-512 (v*), BMI1 (excl. baseline-safe rep bsf/tzcnt),
+  #   BMI2, lzcnt, popcnt, movbe, and SSE4.2 everywhere.
+  # - Reject SSSE3 and SSE4.1 (excl. SSE2 reg-reg pextrw) everywhere except inside Blood's
+  #   explicitly CPUID-gated crypto dispatch helpers (__blood_*_shani / __blood_aes* / __blood_pclmul* / __blood_crc32*).
+  hits="$(objdump -d --no-show-raw-insn "$target" | awk '
+    BEGIN {
+      split("andn bextr blsi blsmsk blsr bzhi mulx pdep pext rorx sarx shlx shrx " \
+            "lzcnt popcnt movbe crc32 " \
+            "pcmpestri pcmpestrm pcmpistri pcmpistrm pcmpgtq", always_arr, " ")
+      for (i in always_arr) always_ban[always_arr[i]] = 1
+
+      split("pshufb palignr phaddw phaddd phaddsw pmaddubsw phsubw phsubd phsubsw " \
+            "psignb psignw psignd pmulhrsw pabsb pabsw pabsd " \
+            "pblendvb blendvps blendvpd ptest " \
+            "pmovsxbw pmovsxbd pmovsxbq pmovsxwd pmovsxwq pmovsxdq " \
+            "pmuldq pcmpeqq movntdqa packusdw " \
+            "pmovzxbw pmovzxbd pmovzxbq pmovzxwd pmovzxwq pmovzxdq " \
+            "pminsb pminsd pminuw pminud pmaxsb pmaxsd pmaxuw pmaxud " \
+            "pmulld phminposuw roundps roundpd roundss roundsd " \
+            "blendps blendpd pblendw pextrb pextrd pextrq " \
+            "extractps insertps pinsrb pinsrd pinsrq dpps dppd mpsadbw", sse_arr, " ")
+      for (i in sse_arr) sse_ban[sse_arr[i]] = 1
+
+      split("lock rep repz repe repnz repne data16 rex rex.W rex.R rex.X rex.B " \
+            "rex.WR rex.WB rex.RX rex.XB rex.RXB rex.WRX rex.WRB rex.WXB rex.WRXB " \
+            "notrack bnd cs ds es fs gs ss", pref, " ")
+      for (i in pref) is_pref[pref[i]] = 1
+      cur_fn = ""
     }
-  }
-')"
-if [[ -n "$ISA_HITS" ]]; then
-  printf 'error: post-baseline instructions detected in %s/stage/blood:\n%s\n' "$WORK" "$ISA_HITS" >&2
+    /^[0-9a-fA-F]+ <[^>]+>:/ {
+      cur_fn = $0
+      sub(/^[^<]*</, "", cur_fn)
+      sub(/>:.*$/, "", cur_fn)
+      next
+    }
+    /\t/ {
+      idx = index($0, "\t")
+      rhs = substr($0, idx + 1)
+      n = split(rhs, tok, /[[:space:]]+/)
+      k = 1
+      while (k <= n && (tok[k] == "" || (tok[k] in is_pref))) k++
+      if (k > n) next
+      m = tok[k]
+      if ((m ~ /^v[a-z][a-z0-9]*$/ && m != "verr" && m != "verw") || (m in always_ban)) {
+        print cur_fn ": " $0
+        hits++
+        if (hits >= 20) exit
+      } else if (m in sse_ban) {
+        if (cur_fn !~ /^__blood_(sha1|sha256)_shani$/ && cur_fn !~ /^__blood_(aes|pclmul|crc32)/) {
+          print cur_fn ": " $0
+          hits++
+          if (hits >= 20) exit
+        }
+      }
+    }
+  ')"
+  if [[ -n "$hits" ]]; then
+    printf 'error: post-baseline instructions detected in %s:\n%s\n' "$label" "$hits" >&2
+    exit 1
+  fi
+}
+
+printf '==> Verifying ELF ISA floor on compiler binary and std-store runtime libraries\n'
+# Check unstripped compiler binary (identical .text to stripped stage/blood, with symbols for CPUID-gated helper check)
+# plus stripped stage/blood notes and dynamic section.
+check_elf_isa "$WORK/bin/blood" "blood (unstripped)"
+stage_notes="$(readelf -n "$WORK/stage/blood" 2>/dev/null || true)"
+if grep -Eqi 'x86-64-v[234]' <<< "$stage_notes"; then
+  printf 'error: stripped stage/blood declares x86-64-v2/v3/v4 in .note.gnu.property\n' >&2
+  exit 1
+fi
+stage_dyn="$(readelf -d "$WORK/stage/blood" 2>/dev/null || true)"
+if grep -q '(RELR)' <<< "$stage_dyn"; then
+  printf 'error: DT_RELR relocation packing found in stripped stage/blood\n' >&2
   exit 1
 fi
 
-readelf -d "$WORK/stage/blood" > "$WORK/dynamic.txt"
-if grep -q '(RELR)' "$WORK/dynamic.txt"; then
-  printf 'error: DT_RELR relocation packing found in binary\n' >&2
+rt_count=0
+while IFS= read -r -d '' rt_file; do
+  rt_count=$((rt_count + 1))
+  check_elf_isa "$rt_file" "${rt_file#"$WORK/stage/"}"
+done < <(find "$WORK/stage/std-store" -type f \( -name '*.so' -o -name '*.a' \) -print0 | sort -z)
+
+if [[ "$rt_count" -eq 0 ]]; then
+  printf 'error: no runtime .so/.a libraries found in %s/stage/std-store\n' "$WORK" >&2
   exit 1
 fi
+printf 'Verified %d std-store runtime/std library archives cleanly.\n' "$rt_count"
 
 printf '==> Max GLIBC symbol versions required:\n'
 readelf -V "$WORK/stage/blood" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5 || true
@@ -223,6 +315,7 @@ fi
   run_target "$WORK/stage/blood" new "$WORK/smoke/hello"
   cd -- "$WORK/smoke/hello"
   run_target "$WORK/stage/blood" check
+  run_target "$WORK/stage/blood" test
   run_target "$WORK/stage/blood" build -o "$WORK/smoke/hello-bin"
   smoke_out="$(run_target "$WORK/smoke/hello-bin")"
   printf 'smoke build output: %s\n' "$smoke_out"
