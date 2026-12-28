@@ -1,0 +1,34 @@
+# Build outputs and staging
+build/
+dist/
+out/
+target/
+tmp/
+.cache/
+
+# Upstream checkout / build inputs
+blood/
+upstream/
+seed/
+sysroot/
+
+# Downloaded archives and checksums
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+*.sha256
+
+# Logs and local env files
+*.log
+.env
+.env.*
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

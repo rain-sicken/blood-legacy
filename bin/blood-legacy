@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# blood-legacy — Safe installer and version manager for generic x86-64 Blood builds
+set -euo pipefail
+IFS=$'\n\t'
+umask 022
+
+readonly VERSION="0.1.0"
+readonly REPO="${BLOOD_LEGACY_REPO:-rain-sicken/blood-legacy}"
+
+if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
+  printf 'error: HOME must be set to an absolute path\n' >&2
+  exit 1
+fi
+
+readonly BLOOD_HOME="${BLOOD_HOME:-$HOME/.blood}"
+if [[ "$BLOOD_HOME" != /* || "$BLOOD_HOME" == "/" ]]; then
+  printf 'error: BLOOD_HOME must be a non-root absolute path: %s\n' "$BLOOD_HOME" >&2
+  exit 1
+fi
+
+readonly TOOLCHAINS_DIR="$BLOOD_HOME/toolchains"
+readonly BIN_DIR="$BLOOD_HOME/bin"
+readonly DEFAULT_LINK="$BLOOD_HOME/default"
+readonly BLOOD_BIN_LINK="$BIN_DIR/blood"
+readonly PREV_FILE="$BLOOD_HOME/.legacy-prev"
+
+tmpdir=""
+staging_dir=""
+
+cleanup() {
+  local rc=$?
+  if [[ -n "${staging_dir:-}" && -d "$staging_dir" ]]; then
+    rm -rf -- "$staging_dir"
+  fi
+  if [[ -n "${tmpdir:-}" && -d "$tmpdir" ]]; then
+    rm -rf -- "$tmpdir"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+warn() {
+  printf 'warning: %s\n' "$1" >&2
+}
+
+usage() {
+  cat <<'EOF'
+blood-legacy — Safe Blood toolchain manager for older x86-64 Linux CPUs (no AVX2/BMI2)
+
+Usage:
+  blood-legacy doctor              Check CPU flags, active Blood install, Clang, and BLOOD_CPU
+  blood-legacy update              Install the latest generic release from GitHub
+  blood-legacy install <version>   Install a specific release (e.g. v0.0.25 or 0.0.25)
+  blood-legacy list                List installed toolchains in ~/.blood/toolchains
+  blood-legacy use <version>       Switch active ~/.blood/default to an installed version
+  blood-legacy rollback            Switch back to the previously active toolchain
+  blood-legacy --version           Print blood-legacy version
+  blood-legacy --help              Show this help
+EOF
+}
+
+validate_version() {
+  local raw="$1"
+  if [[ ! "$raw" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    die "invalid version string '$raw' (expected vX.Y.Z or X.Y.Z)"
+  fi
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+refuse_non_symlink() {
+  local target="$1"
+  if [[ -e "$target" && ! -L "$target" ]]; then
+    die "refusing to overwrite non-symlink path: $target (inspect and move it manually)"
+  fi
+}
+
+fetch_https() {
+  local url="$1"
+  local out="$2"
+  curl --fail --show-error --location \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --silent --retry 3 --retry-connrefused \
+    --connect-timeout 15 --max-time 300 \
+    --output "$out" -- "$url"
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$file" | awk '{print $1}'
+  else
+    die "neither sha256sum nor shasum is installed"
+  fi
+}
+
+verify_sha256_exact() {
+  local sums_file="$1"
+  local archive_path="$2"
+  local expected_name="$3"
+
+  [[ -f "$sums_file" ]] || die "checksum file missing: $sums_file"
+  [[ -f "$archive_path" ]] || die "archive missing: $archive_path"
+  [[ "$expected_name" != */* && -n "$expected_name" ]] || die "invalid archive basename: $expected_name"
+
+  local matches match_count expected_hash actual_hash
+  matches="$(awk -v target="$expected_name" '
+    NF == 2 {
+      h = $1
+      f = $2
+      sub(/^\*/, "", f)
+      if (f == target) {
+        print tolower(h)
+      }
+    }
+  ' "$sums_file")"
+
+  match_count="$(printf '%s\n' "$matches" | awk 'NF {c++} END {print c+0}')"
+  if [[ "$match_count" -ne 1 ]]; then
+    die "expected exactly 1 SHA-256 entry for '$expected_name' in SHA256SUMS.txt, found $match_count"
+  fi
+
+  expected_hash="$(printf '%s\n' "$matches" | awk 'NF {print; exit}')"
+  if [[ ! "$expected_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    die "malformed SHA-256 digest for '$expected_name': '$expected_hash'"
+  fi
+
+  actual_hash="$(compute_sha256 "$archive_path" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$actual_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    die "failed to compute valid SHA-256 digest for '$archive_path'"
+  fi
+
+  if [[ "$actual_hash" != "$expected_hash" ]]; then
+    die "SHA-256 mismatch for '$expected_name' (expected $expected_hash, got $actual_hash)"
+  fi
+}
+
+validate_tar_safe() {
+  local archive_path="$1"
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$archive_path" << 'PY' || die "tar archive failed safety validation: $archive_path"
+import posixpath
+import sys
+import tarfile
+
+archive = sys.argv[1]
+count = 0
+with tarfile.open(archive, mode="r:*") as tf:
+    for m in tf.getmembers():
+        count += 1
+        name = m.name
+        if not name or "\x00" in name or "\n" in name or "\r" in name:
+            print(f"unsafe entry name: {name!r}", file=sys.stderr)
+            sys.exit(1)
+        if name.startswith("/") or name.startswith("\\"):
+            print(f"absolute path rejected: {name!r}", file=sys.stderr)
+            sys.exit(1)
+        parts = name.split("/")
+        if ".." in parts:
+            print(f"path traversal rejected: {name!r}", file=sys.stderr)
+            sys.exit(1)
+        norm = posixpath.normpath(name)
+        if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+            print(f"normalized path escapes root: {name!r}", file=sys.stderr)
+            sys.exit(1)
+        if not (m.isfile() or m.isdir()):
+            print(f"unsupported member type ({m.type!r}) rejected: {name!r}", file=sys.stderr)
+            sys.exit(1)
+if count == 0:
+    print("empty archive rejected", file=sys.stderr)
+    sys.exit(1)
+PY
+    return 0
+  fi
+
+  local listing names
+  listing="$(tar -tvzf "$archive_path")" || die "failed to list archive: $archive_path"
+  [[ -n "$listing" ]] || die "archive is empty: $archive_path"
+
+  while IFS= read -r line; do
+    local ftype="${line:0:1}"
+    case "$ftype" in
+      -|d) ;;
+      *) die "disallowed tar entry type '$ftype': $line" ;;
+    esac
+  done <<< "$listing"
+
+  names="$(tar -tzf "$archive_path")" || die "failed to read archive paths: $archive_path"
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || die "empty entry path in archive"
+    if [[ "$name" == /* ]]; then
+      die "absolute path rejected in archive: $name"
+    fi
+    if [[ "$name" == ".." || "$name" == ../* || "$name" == */../* || "$name" == */.. ]]; then
+      die "path traversal rejected in archive: $name"
+    fi
+  done <<< "$names"
+}
+
+atomic_symlink_swap() {
+  local target="$1"
+  local link_path="$2"
+  local link_dir
+  link_dir="$(dirname -- "$link_path")"
+
+  refuse_non_symlink "$link_path"
+  mkdir -p -- "$link_dir"
+
+  local tmp_link
+  tmp_link="$(mktemp "$link_dir/.tmp.link.XXXXXX")"
+  rm -f -- "$tmp_link"
+  ln -s -- "$target" "$tmp_link"
+
+  local mv_ver=""
+  mv_ver="$(mv --version 2>/dev/null || true)"
+  if [[ "$mv_ver" == *"GNU coreutils"* ]]; then
+    mv -Tf -- "$tmp_link" "$link_path"
+  else
+    mv -f -- "$tmp_link" "$link_path"
+  fi
+}
+
+current_toolchain_tag() {
+  if [[ -L "$DEFAULT_LINK" ]]; then
+    local resolved
+    resolved="$(readlink -- "$DEFAULT_LINK")"
+    basename -- "$resolved"
+  fi
+}
+
+record_previous_toolchain() {
+  local prev
+  prev="$(current_toolchain_tag || true)"
+  if [[ -n "$prev" && "$prev" != "$1" ]]; then
+    printf '%s\n' "$prev" > "$PREV_FILE"
+  fi
+}
+
+smoke_test_toolchain() {
+  local blood_bin="$1"
+  local test_root="$2"
+
+  [[ -x "$blood_bin" ]] || die "staged binary is not executable: $blood_bin"
+
+  printf 'Smoke-testing %s...\n' "$blood_bin"
+  BLOOD_CPU=generic "$blood_bin" --version || die "smoke test failed: blood --version"
+
+  local proj_dir="$test_root/smoke_proj"
+  BLOOD_CPU=generic "$blood_bin" new "$proj_dir" >/dev/null || die "smoke test failed: blood new"
+  (
+    cd -- "$proj_dir"
+    BLOOD_CPU=generic "$blood_bin" check >/dev/null || die "smoke test failed: blood check"
+    BLOOD_CPU=generic "$blood_bin" run >/dev/null || die "smoke test failed: blood run"
+  )
+}
+
+resolve_latest_tag() {
+  local api_url="https://api.github.com/repos/${REPO}/releases/latest"
+  local body tag
+
+  tmpdir="${tmpdir:-$(mktemp -d)}"
+  fetch_https "$api_url" "$tmpdir/latest.json"
+  body="$tmpdir/latest.json"
+
+  if command -v python3 >/dev/null 2>&1; then
+    tag="$(python3 - "$body" << 'PY'
+import json, sys
+data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+print(data.get("tag_name", ""))
+PY
+)"
+  else
+    tag="$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' "$body" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/')"
+  fi
+
+  [[ -n "$tag" ]] || die "could not resolve latest release tag from ${REPO}"
+  printf '%s\n' "$tag"
+}
+
+cmd_doctor() {
+  local arch model flags_line has_avx2 has_bmi2
+  arch="$(uname -m)"
+  printf 'Architecture: %s\n' "$arch"
+  if [[ "$arch" != "x86_64" ]]; then
+    warn "blood-legacy targets Linux x86_64 (detected: $arch)"
+  fi
+
+  if [[ -r /proc/cpuinfo ]]; then
+    model="$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)"
+    flags_line="$(awk -F': ' '/^flags/ {print $2; exit}' /proc/cpuinfo)"
+    printf 'CPU:          %s\n' "${model:-unknown}"
+    has_avx2="no"
+    has_bmi2="no"
+    grep -qw 'avx2' <<< "$flags_line" && has_avx2="yes"
+    grep -qw 'bmi2' <<< "$flags_line" && has_bmi2="yes"
+    printf 'AVX2 / BMI2:  avx2=%s bmi2=%s\n' "$has_avx2" "$has_bmi2"
+    if [[ "$has_avx2" == "no" || "$has_bmi2" == "no" ]]; then
+      printf 'ISA status:   Pre-x86-64-v3 CPU detected — generic Blood builds required.\n'
+    else
+      printf 'ISA status:   x86-64-v3 capable (official Blood builds also work on this CPU).\n'
+    fi
+  fi
+
+  if command -v clang >/dev/null 2>&1; then
+    printf 'Clang:        %s\n' "$(clang --version | head -n 1)"
+  else
+    warn "clang not found in PATH (Blood requires Clang 16+)"
+  fi
+
+  if [[ -n "${BLOOD_CPU:-}" ]]; then
+    printf 'BLOOD_CPU:    %s\n' "$BLOOD_CPU"
+  else
+    warn "BLOOD_CPU is not set; add 'export BLOOD_CPU=generic' to your shell profile so compiled apps run without AVX2"
+  fi
+
+  if [[ -L "$DEFAULT_LINK" ]]; then
+    printf 'Active link:  %s -> %s\n' "$DEFAULT_LINK" "$(readlink -- "$DEFAULT_LINK")"
+  else
+    printf 'Active link:  (none)\n'
+  fi
+
+  if [[ -x "$BLOOD_BIN_LINK" ]]; then
+    printf 'Active blood: %s\n' "$("$BLOOD_BIN_LINK" --version 2>&1 | head -n 1)"
+  else
+    printf 'Active blood: (not installed at %s)\n' "$BLOOD_BIN_LINK"
+  fi
+}
+
+cmd_install() {
+  [[ $# -eq 1 ]] || die "usage: blood-legacy install <version>"
+  [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || die "blood-legacy only supports Linux x86_64"
+  command -v curl >/dev/null 2>&1 || die "curl is required"
+  command -v tar >/dev/null 2>&1 || die "tar is required"
+
+  local ver tag archive_name base_url
+  ver="$(validate_version "$1")"
+  tag="v${ver}"
+  archive_name="blood-${ver}-linux-x86_64-generic.tar.gz"
+  base_url="https://github.com/${REPO}/releases/download/${tag}"
+
+  refuse_non_symlink "$DEFAULT_LINK"
+  refuse_non_symlink "$BLOOD_BIN_LINK"
+  mkdir -p -- "$TOOLCHAINS_DIR" "$BIN_DIR"
+
+  local old_umask
+  old_umask="$(umask)"
+  umask 077
+  tmpdir="$(mktemp -d)"
+  umask "$old_umask"
+
+  local archive_path="$tmpdir/$archive_name"
+  local sums_path="$tmpdir/SHA256SUMS.txt"
+
+  printf 'Downloading %s (%s)...\n' "$archive_name" "$tag"
+  fetch_https "${base_url}/SHA256SUMS.txt" "$sums_path"
+  fetch_https "${base_url}/${archive_name}" "$archive_path"
+
+  printf 'Verifying SHA-256 checksum...\n'
+  verify_sha256_exact "$sums_path" "$archive_path" "$archive_name"
+
+  printf 'Validating archive safety...\n'
+  validate_tar_safe "$archive_path"
+
+  staging_dir="$TOOLCHAINS_DIR/${tag}.staging.$$"
+  [[ ! -e "$staging_dir" ]] || die "staging directory already exists: $staging_dir"
+  mkdir -- "$staging_dir"
+
+  tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$staging_dir"
+  chmod 0755 "$staging_dir/blood"
+
+  smoke_test_toolchain "$staging_dir/blood" "$tmpdir"
+
+  local final_dir="$TOOLCHAINS_DIR/${tag}"
+  if [[ -e "$final_dir" ]]; then
+    local backup_dir="$TOOLCHAINS_DIR/.${tag}.old.$$"
+    mv -- "$final_dir" "$backup_dir"
+    mv -- "$staging_dir" "$final_dir"
+    staging_dir=""
+    rm -rf -- "$backup_dir"
+  else
+    mv -- "$staging_dir" "$final_dir"
+    staging_dir=""
+  fi
+
+  record_previous_toolchain "$tag"
+  atomic_symlink_swap "toolchains/${tag}" "$DEFAULT_LINK"
+  atomic_symlink_swap "../default/blood" "$BLOOD_BIN_LINK"
+
+  printf 'Successfully activated Blood %s at %s\n' "$tag" "$final_dir"
+  if [[ -z "${BLOOD_CPU:-}" ]]; then
+    printf "Reminder: set 'export BLOOD_CPU=generic' in your shell profile so your compiled Blood apps run without AVX2.\n"
+  fi
+}
+
+cmd_update() {
+  printf 'Checking latest generic release from %s...\n' "$REPO"
+  local latest_tag
+  latest_tag="$(resolve_latest_tag)"
+  cmd_install "$latest_tag"
+}
+
+cmd_list() {
+  local active
+  active="$(current_toolchain_tag || true)"
+  if [[ ! -d "$TOOLCHAINS_DIR" ]]; then
+    printf 'No toolchains installed in %s\n' "$TOOLCHAINS_DIR"
+    return 0
+  fi
+  local found=0
+  for entry in "$TOOLCHAINS_DIR"/v*; do
+    [[ -d "$entry" ]] || continue
+    local name
+    name="$(basename -- "$entry")"
+    [[ "$name" == *.staging.* ]] && continue
+    found=1
+    if [[ "$name" == "$active" ]]; then
+      printf '* %s (active)\n' "$name"
+    else
+      printf '  %s\n' "$name"
+    fi
+  done
+  if [[ "$found" -eq 0 ]]; then
+    printf 'No toolchains installed in %s\n' "$TOOLCHAINS_DIR"
+  fi
+}
+
+cmd_use() {
+  [[ $# -eq 1 ]] || die "usage: blood-legacy use <version>"
+  local ver tag target_dir
+  ver="$(validate_version "$1")"
+  tag="v${ver}"
+  target_dir="$TOOLCHAINS_DIR/${tag}"
+  [[ -x "$target_dir/blood" ]] || die "toolchain ${tag} is not installed in $TOOLCHAINS_DIR"
+
+  BLOOD_CPU=generic "$target_dir/blood" --version >/dev/null || die "toolchain ${tag} failed --version check"
+
+  record_previous_toolchain "$tag"
+  atomic_symlink_swap "toolchains/${tag}" "$DEFAULT_LINK"
+  atomic_symlink_swap "../default/blood" "$BLOOD_BIN_LINK"
+  printf 'Switched active Blood toolchain to %s\n' "$tag"
+}
+
+cmd_rollback() {
+  local prev=""
+  if [[ -r "$PREV_FILE" ]]; then
+    prev="$(head -n 1 "$PREV_FILE" | tr -d '[:space:]')"
+  fi
+
+  if [[ -z "$prev" ]]; then
+    die "no previous toolchain recorded; run 'blood-legacy list' and 'blood-legacy use <version>'"
+  fi
+
+  cmd_use "$prev"
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    usage
+    exit 2
+  fi
+
+  case "$1" in
+    doctor) shift; cmd_doctor "$@" ;;
+    update) shift; cmd_update "$@" ;;
+    install) shift; cmd_install "$@" ;;
+    list) shift; cmd_list "$@" ;;
+    use) shift; cmd_use "$@" ;;
+    rollback) shift; cmd_rollback "$@" ;;
+    -v|--version) printf 'blood-legacy %s\n' "$VERSION" ;;
+    -h|--help) usage ;;
+    *) die "unknown command '$1' (run 'blood-legacy --help')" ;;
+  esac
+}
+
+main "$@"
