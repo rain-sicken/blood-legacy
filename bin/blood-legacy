@@ -24,20 +24,31 @@ readonly DEFAULT_LINK="$BLOOD_HOME/default"
 readonly BLOOD_BIN_LINK="$BIN_DIR/blood"
 readonly PREV_FILE="$BLOOD_HOME/.legacy-prev"
 
-tmpdir=""
-staging_dir=""
+CLEANUP_PATHS=()
+RESOLVED_LATEST_TAG=""
+REQUIRE_ATTESTATION=0
 
 cleanup() {
   local rc=$?
-  if [[ -n "${staging_dir:-}" && -d "$staging_dir" ]]; then
-    rm -rf -- "$staging_dir"
-  fi
-  if [[ -n "${tmpdir:-}" && -d "$tmpdir" ]]; then
-    rm -rf -- "$tmpdir"
-  fi
+  local p
+  for p in "${CLEANUP_PATHS[@]}"; do
+    if [[ -n "$p" && -e "$p" ]]; then
+      rm -rf -- "$p"
+    fi
+  done
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
+
+make_tmpdir() {
+  local old_umask d
+  old_umask="$(umask)"
+  umask 077
+  d="$(mktemp -d "${TMPDIR:-/tmp}/blood-legacy.XXXXXX")"
+  umask "$old_umask"
+  CLEANUP_PATHS+=("$d")
+  CREATED_TMPDIR="$d"
+}
 
 die() {
   printf 'error: %s\n' "$1" >&2
@@ -53,14 +64,15 @@ usage() {
 blood-legacy — Safe Blood toolchain manager for older x86-64 Linux CPUs (no AVX2/BMI2)
 
 Usage:
-  blood-legacy doctor              Check CPU flags, active Blood install, Clang, and BLOOD_CPU
-  blood-legacy update              Install the latest generic release from GitHub
-  blood-legacy install <version>   Install a specific release (e.g. v0.0.25 or 0.0.25)
-  blood-legacy list                List installed toolchains in ~/.blood/toolchains
-  blood-legacy use <version>       Switch active ~/.blood/default to an installed version
-  blood-legacy rollback            Switch back to the previously active toolchain
-  blood-legacy --version           Print blood-legacy version
-  blood-legacy --help              Show this help
+  blood-legacy doctor                             Check CPU flags, active Blood install, Clang, and BLOOD_CPU
+  blood-legacy update [--require-attestation]     Install the latest generic release from GitHub
+  blood-legacy install [--require-attestation] <version>
+                                                  Install a specific release (e.g. v0.0.25 or 0.0.25)
+  blood-legacy list                               List installed toolchains in ~/.blood/toolchains
+  blood-legacy use <version>                      Switch active ~/.blood/default to an installed version
+  blood-legacy rollback                           Switch back to the previously active toolchain
+  blood-legacy --version                          Print blood-legacy version
+  blood-legacy --help                             Show this help
 EOF
 }
 
@@ -141,11 +153,30 @@ verify_sha256_exact() {
   fi
 }
 
+verify_attestation() {
+  local archive_path="$1"
+
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    printf 'Verifying GitHub build provenance attestation...\n'
+    if ! gh attestation verify "$archive_path" --repo "$REPO" >/dev/null; then
+      die "GitHub build provenance attestation verification failed for $(basename -- "$archive_path")"
+    fi
+    printf 'Build provenance attestation verified for %s.\n' "$REPO"
+    return 0
+  fi
+
+  if [[ "$REQUIRE_ATTESTATION" -eq 1 ]]; then
+    die "--require-attestation specified, but 'gh' is not installed or not authenticated (run 'gh auth login')"
+  fi
+
+  printf "Note: skipping GitHub build provenance check (install and authenticate 'gh', or pass --require-attestation to enforce).\n"
+}
+
 validate_tar_safe() {
   local archive_path="$1"
 
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$archive_path" << 'PY' || die "tar archive failed safety validation: $archive_path"
+    python3 -I - "$archive_path" << 'PY' || die "tar archive failed safety validation: $archive_path"
 import posixpath
 import sys
 import tarfile
@@ -263,25 +294,53 @@ smoke_test_toolchain() {
 
 resolve_latest_tag() {
   local api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  local body tag
+  local req_dir body http_code tag
 
-  tmpdir="${tmpdir:-$(mktemp -d)}"
-  fetch_https "$api_url" "$tmpdir/latest.json"
-  body="$tmpdir/latest.json"
+  make_tmpdir
+  req_dir="$CREATED_TMPDIR"
+  body="$req_dir/latest.json"
+
+  http_code="$(curl --show-error --location \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --silent --retry 3 --retry-connrefused \
+    --connect-timeout 15 --max-time 60 \
+    --write-out '%{http_code}' \
+    --output "$body" -- "$api_url")" || die "failed to query GitHub Releases API for ${REPO}"
+
+  if [[ "$http_code" == "404" ]]; then
+    rm -rf -- "$req_dir"
+    die "no generic releases are published yet in ${REPO} (check https://github.com/${REPO}/releases or https://github.com/${REPO}/actions)"
+  fi
+
+  if [[ "$http_code" != "200" ]]; then
+    rm -rf -- "$req_dir"
+    die "GitHub Releases API returned HTTP ${http_code} for ${REPO}"
+  fi
 
   if command -v python3 >/dev/null 2>&1; then
-    tag="$(python3 - "$body" << 'PY'
+    tag="$(python3 -I - "$body" << 'PY'
 import json, sys
-data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-print(data.get("tag_name", ""))
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict):
+    val = data.get("tag_name", "")
+    if isinstance(val, str):
+        print(val)
 PY
 )"
   else
     tag="$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' "$body" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/')"
   fi
 
-  [[ -n "$tag" ]] || die "could not resolve latest release tag from ${REPO}"
-  printf '%s\n' "$tag"
+  rm -rf -- "$req_dir"
+
+  if [[ -z "$tag" ]]; then
+    die "no generic releases are published yet in ${REPO} (check https://github.com/${REPO}/releases)"
+  fi
+  RESOLVED_LATEST_TAG="$tag"
 }
 
 cmd_doctor() {
@@ -334,13 +393,32 @@ cmd_doctor() {
 }
 
 cmd_install() {
-  [[ $# -eq 1 ]] || die "usage: blood-legacy install <version>"
+  local raw_ver=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-attestation)
+        REQUIRE_ATTESTATION=1
+        shift
+        ;;
+      -*)
+        die "unknown option '$1' for install"
+        ;;
+      *)
+        if [[ -n "$raw_ver" ]]; then
+          die "usage: blood-legacy install [--require-attestation] <version>"
+        fi
+        raw_ver="$1"
+        shift
+        ;;
+    esac
+  done
+  [[ -n "$raw_ver" ]] || die "usage: blood-legacy install [--require-attestation] <version>"
   [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || die "blood-legacy only supports Linux x86_64"
   command -v curl >/dev/null 2>&1 || die "curl is required"
   command -v tar >/dev/null 2>&1 || die "tar is required"
 
   local ver tag archive_name base_url
-  ver="$(validate_version "$1")"
+  ver="$(validate_version "$raw_ver")"
   tag="v${ver}"
   archive_name="blood-${ver}-linux-x86_64-generic.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
@@ -349,14 +427,12 @@ cmd_install() {
   refuse_non_symlink "$BLOOD_BIN_LINK"
   mkdir -p -- "$TOOLCHAINS_DIR" "$BIN_DIR"
 
-  local old_umask
-  old_umask="$(umask)"
-  umask 077
-  tmpdir="$(mktemp -d)"
-  umask "$old_umask"
+  local dl_dir
+  make_tmpdir
+  dl_dir="$CREATED_TMPDIR"
 
-  local archive_path="$tmpdir/$archive_name"
-  local sums_path="$tmpdir/SHA256SUMS.txt"
+  local archive_path="$dl_dir/$archive_name"
+  local sums_path="$dl_dir/SHA256SUMS.txt"
 
   printf 'Downloading %s (%s)...\n' "$archive_name" "$tag"
   fetch_https "${base_url}/SHA256SUMS.txt" "$sums_path"
@@ -365,29 +441,32 @@ cmd_install() {
   printf 'Verifying SHA-256 checksum...\n'
   verify_sha256_exact "$sums_path" "$archive_path" "$archive_name"
 
+  verify_attestation "$archive_path"
+
   printf 'Validating archive safety...\n'
   validate_tar_safe "$archive_path"
 
-  staging_dir="$TOOLCHAINS_DIR/${tag}.staging.$$"
+  local staging_dir="$TOOLCHAINS_DIR/${tag}.staging.$$"
   [[ ! -e "$staging_dir" ]] || die "staging directory already exists: $staging_dir"
   mkdir -- "$staging_dir"
+  CLEANUP_PATHS+=("$staging_dir")
 
   tar --no-same-owner --no-same-permissions -xzf "$archive_path" -C "$staging_dir"
   chmod 0755 "$staging_dir/blood"
 
-  smoke_test_toolchain "$staging_dir/blood" "$tmpdir"
+  smoke_test_toolchain "$staging_dir/blood" "$dl_dir"
 
   local final_dir="$TOOLCHAINS_DIR/${tag}"
   if [[ -e "$final_dir" ]]; then
     local backup_dir="$TOOLCHAINS_DIR/.${tag}.old.$$"
     mv -- "$final_dir" "$backup_dir"
     mv -- "$staging_dir" "$final_dir"
-    staging_dir=""
     rm -rf -- "$backup_dir"
   else
     mv -- "$staging_dir" "$final_dir"
-    staging_dir=""
   fi
+
+  rm -rf -- "$dl_dir"
 
   record_previous_toolchain "$tag"
   atomic_symlink_swap "toolchains/${tag}" "$DEFAULT_LINK"
@@ -400,10 +479,21 @@ cmd_install() {
 }
 
 cmd_update() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --require-attestation)
+        REQUIRE_ATTESTATION=1
+        shift
+        ;;
+      *)
+        die "usage: blood-legacy update [--require-attestation]"
+        ;;
+    esac
+  done
   printf 'Checking latest generic release from %s...\n' "$REPO"
-  local latest_tag
-  latest_tag="$(resolve_latest_tag)"
-  cmd_install "$latest_tag"
+  RESOLVED_LATEST_TAG=""
+  resolve_latest_tag
+  cmd_install "$RESOLVED_LATEST_TAG"
 }
 
 cmd_list() {

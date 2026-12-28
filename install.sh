@@ -5,22 +5,25 @@ IFS=$'\n\t'
 umask 022
 
 readonly REPO="${BLOOD_LEGACY_REPO:-rain-sicken/blood-legacy}"
-readonly BRANCH="${BLOOD_LEGACY_BRANCH:-main}"
+readonly REF="${BLOOD_LEGACY_REF:-cli-v0.1.0}"
 readonly INSTALL_DIR="${BLOOD_LEGACY_BIN_DIR:-$HOME/.local/bin}"
 readonly TARGET_PATH="$INSTALL_DIR/blood-legacy"
-readonly SOURCE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/bin/blood-legacy"
+readonly SOURCE_URL="https://raw.githubusercontent.com/${REPO}/${REF}/bin/blood-legacy"
 
 if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
   printf 'error: HOME must be set to an absolute path\n' >&2
   exit 1
 fi
 
-tmpdir=""
+CLEANUP_DIRS=()
 cleanup() {
   local rc=$?
-  if [[ -n "${tmpdir:-}" && -d "$tmpdir" ]]; then
-    rm -rf -- "$tmpdir"
-  fi
+  local d
+  for d in "${CLEANUP_DIRS[@]}"; do
+    if [[ -n "$d" && -d "$d" ]]; then
+      rm -rf -- "$d"
+    fi
+  done
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -31,9 +34,10 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 mkdir -p -- "$INSTALL_DIR"
-tmpdir="$(mktemp -d)"
+tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/blood-legacy-install.XXXXXX")"
+CLEANUP_DIRS+=("$tmpdir")
 
-printf 'Downloading blood-legacy from %s...\n' "$SOURCE_URL"
+printf 'Downloading blood-legacy (%s) from %s...\n' "$REF" "$SOURCE_URL"
 curl --fail --show-error --location \
   --proto '=https' --proto-redir '=https' --tlsv1.2 \
   --silent --retry 3 --retry-connrefused \
