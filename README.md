@@ -139,7 +139,7 @@ Verified with Blood `v0.0.25` (`BLOOD_CPU=generic`) on:
 - **Unofficial project:** Community-maintained and not affiliated with or endorsed by Anomaly.
 - **Pre-alpha upstream:** Blood is early pre-alpha software with no backward-compatibility guarantees before `1.0`. Upstream bootstrap or build script changes may occasionally require a CI fix before a new tag publishes.
 - **Unaudited crypto/TLS:** Blood's cryptography and TLS packages are unaudited — **do not use in production**.
-- **Platform scope:** Linux `x86-64` only.
+- **Platform scope:** Linux `x86-64` only. Official Windows `x86-64` compiler releases were already pinned to baseline `x86-64` upstream ([`anomalyco/blood#3519`](https://github.com/anomalyco/blood/pull/3519))—Windows users on older CPUs only need `BLOOD_CPU=generic` for compiled output—and Apple Silicon macOS (`arm64`) is unaffected.
 - **Source builds need AVX2:** Compiling from source via `scripts/build-generic.sh` requires an `x86-64-v3` (AVX2/BMI2) host because upstream's bootstrap binary requires `x86-64-v3`. Legacy CPUs should consume the prebuilt generic releases (or build via GitHub Actions).
 - **No `blood-dev`:** Only the `blood` compiler and its matching `std-store` are packaged.
 - **Performance trade-off:** Generic `x86-64` builds disable AVX2/BMI2 SIMD optimizations and will be slower than native `x86-64-v3` builds on newer CPUs.
