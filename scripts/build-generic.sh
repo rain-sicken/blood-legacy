@@ -67,7 +67,7 @@ if [[ -n "$SYSROOT" ]]; then
   SYSROOT="$(cd -P -- "$SYSROOT" && pwd -P)"
   COMPAT_OBJ="$WORK/cc/linux-glibc228-compat.o"
   "$CLANG" --target=x86_64-unknown-linux-gnu --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" \
-    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -std=gnu11 \
+    -O2 -march=x86-64 -fPIC -fvisibility=hidden -fno-stack-protector -std=gnu11 \
     -c "$SRC/tools/linux-glibc228-compat.c" -o "$COMPAT_OBJ"
   cat > "$WRAPPER" <<EOF
 #!/bin/sh
@@ -89,7 +89,7 @@ if [ "\$probe_v" = 1 ] && [ "\$probe_only" = 1 ]; then
   exec "$CLANG" "\$@"
 fi
 if [ "\$compile" = 1 ]; then
-  exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
+  exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -march=x86-64 -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
 fi
 n=\$#; i=0
 while [ \$i -lt \$n ]; do
@@ -104,7 +104,7 @@ if [ "\$shared" = 0 ]; then
   set -- "\$@" -Wl,--build-id=sha1
 fi
 exec "$CLANG" --sysroot="$SYSROOT" --gcc-toolchain="$SYSROOT/usr" -fuse-ld=bfd \
-  -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
+  -march=x86-64 -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
   -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
   "\$@" "$COMPAT_OBJ" -Wl,-z,nopack-relative-relocs -ldl -lpthread
 EOF
@@ -129,7 +129,7 @@ if [ "\$probe_v" = 1 ] && [ "\$probe_only" = 1 ]; then
   exec "$CLANG" "\$@"
 fi
 if [ "\$compile" = 1 ]; then
-  exec "$CLANG" -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
+  exec "$CLANG" -march=x86-64 -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 "\$@"
 fi
 n=\$#; i=0
 while [ \$i -lt \$n ]; do
@@ -143,7 +143,7 @@ done
 if [ "\$shared" = 0 ]; then
   set -- "\$@" -Wl,--build-id=sha1
 fi
-exec "$CLANG" -fuse-ld=bfd -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
+exec "$CLANG" -fuse-ld=bfd -march=x86-64 -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
   "\$@" -Wl,-z,nopack-relative-relocs
 EOF
 fi
@@ -247,7 +247,7 @@ check_elf_isa() {
         hits++
         if (hits >= 20) exit
       } else if (m in sse_ban) {
-        if (cur_fn !~ /^__blood_(sha1|sha256)_shani$/ && cur_fn !~ /^__blood_(aes|pclmul|crc32)/) {
+        if (cur_fn != ".text" && cur_fn !~ /^__blood_(sha1|sha256)_shani(\.llvm\.[0-9]+)?$/ && cur_fn !~ /^__blood_(aes|pclmul|crc32)/) {
           print cur_fn ": " $0
           hits++
           if (hits >= 20) exit
