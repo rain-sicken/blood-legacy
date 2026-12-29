@@ -1,0 +1,23 @@
+# Maintainer: RainSicken <144169504+rain-sicken@users.noreply.github.com>
+pkgname=blood-legacy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Safe version manager and generic x86-64 Linux builds for anomalyco/blood on older CPUs without AVX2/BMI2"
+arch=('x86_64')
+url="https://github.com/rain-sicken/blood-legacy"
+license=('MIT')
+depends=('bash' 'clang' 'coreutils' 'curl' 'gawk' 'grep' 'sed' 'tar')
+optdepends=(
+  'github-cli: verify GitHub OIDC SLSA build provenance attestations (--require-attestation)'
+  'python: strict tar archive safety validation and GitHub release JSON parsing'
+)
+install="${pkgname}.install"
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/cli-v${pkgver}.tar.gz")
+sha256sums=('8139daeeee6d9f68bb28e7265797742e80eb683f39616834f7e48df764f64b45')
+
+package() {
+  cd "${srcdir}/${pkgname}-cli-v${pkgver}"
+  install -Dm755 "bin/blood-legacy" "${pkgdir}/usr/bin/blood-legacy"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

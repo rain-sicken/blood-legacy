@@ -39,6 +39,16 @@ export BLOOD_CPU=generic
 
 Reload your shell profile (for example, `source ~/.bashrc`) after editing it.
 
+### Arch Linux (PKGBUILD)
+
+A tested Arch Linux `PKGBUILD` is included under [`packaging/aur/`](packaging/aur/) (ready for AUR upload once AUR registration reopens):
+
+```sh
+git clone https://github.com/rain-sicken/blood-legacy.git
+cd blood-legacy/packaging/aur
+makepkg -si
+```
+
 ## Usage
 
 ```sh

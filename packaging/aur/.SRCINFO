@@ -1,0 +1,22 @@
+pkgbase = blood-legacy
+	pkgdesc = Safe version manager and generic x86-64 Linux builds for anomalyco/blood on older CPUs without AVX2/BMI2
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/rain-sicken/blood-legacy
+	install = blood-legacy.install
+	arch = x86_64
+	license = MIT
+	depends = bash
+	depends = clang
+	depends = coreutils
+	depends = curl
+	depends = gawk
+	depends = grep
+	depends = sed
+	depends = tar
+	optdepends = github-cli: verify GitHub OIDC SLSA build provenance attestations (--require-attestation)
+	optdepends = python: strict tar archive safety validation and GitHub release JSON parsing
+	source = blood-legacy-0.1.0.tar.gz::https://github.com/rain-sicken/blood-legacy/archive/refs/tags/cli-v0.1.0.tar.gz
+	sha256sums = 8139daeeee6d9f68bb28e7265797742e80eb683f39616834f7e48df764f64b45
+
+pkgname = blood-legacy
